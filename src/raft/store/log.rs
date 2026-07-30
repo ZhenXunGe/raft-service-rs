@@ -49,11 +49,23 @@ struct FlushWorkerHandle<C>
 where
     C: RaftTypeConfig,
 {
+    /// Serializes every log-store write across cloned handles. Methods that
+    /// complete synchronously also wait for a flush barrier before applying
+    /// their write, so their OpenRaft completion cannot overtake an earlier
+    /// append callback.
+    write_order: tokio::sync::Mutex<()>,
     /// FIFO queue into the worker. `Option` so `Drop` can close the channel
-    /// before joining. Callbacks are completed strictly in append order — see
-    /// `flush_worker` for why this ordering is load-bearing.
-    tx: Option<tokio::sync::mpsc::UnboundedSender<IOFlushed<C>>>,
+    /// before joining.
+    tx: Option<tokio::sync::mpsc::UnboundedSender<FlushRequest<C>>>,
     join: Option<std::thread::JoinHandle<()>>,
+}
+
+enum FlushRequest<C>
+where
+    C: RaftTypeConfig,
+{
+    Append(IOFlushed<C>),
+    Barrier(tokio::sync::oneshot::Sender<Result<(), String>>),
 }
 
 impl<C> Drop for FlushWorkerHandle<C>
@@ -70,10 +82,10 @@ where
     }
 }
 
-/// Dedicated WAL-flush worker: drains queued `IOFlushed` callbacks FIFO,
+/// Dedicated WAL-flush worker: drains queued append callbacks FIFO,
 /// performs ONE `flush_wal` per drained batch (the WAL is global, so a single
 /// flush covers every append that was enqueued before it — free group commit),
-/// then completes the callbacks in append order.
+/// then completes callbacks and barriers in submission order.
 ///
 /// WHY ORDERING MATTERS (match-server silent-freeze root cause): openraft 0.10
 /// collects `io_completed` notifications through a WATCH channel (last write
@@ -82,13 +94,14 @@ where
 /// `spawn_blocking` allowed under rapid successive writes — the completion for
 /// the HIGHER log index can be overwritten by a lower one and is then lost
 /// forever: `committed` never advances past it, and every `client_write` /
-/// linearizable read hangs silently. A single FIFO worker makes out-of-order
-/// completion impossible by construction.
+/// linearizable read hangs silently. `save_vote`, `truncate`, and `purge` wait
+/// for a barrier on this same queue before applying their writes, so completion
+/// order stays monotonic across every OpenRaft write operation.
 ///
 /// A `flush_wal` error or panic is reported loudly and propagated to every
 /// affected callback as an IO error (openraft treats that as Fatal — loud,
 /// not a silent hang).
-fn flush_worker<C>(db: Arc<DB>, mut rx: tokio::sync::mpsc::UnboundedReceiver<IOFlushed<C>>)
+fn flush_worker<C>(db: Arc<DB>, mut rx: tokio::sync::mpsc::UnboundedReceiver<FlushRequest<C>>)
 where
     C: RaftTypeConfig,
 {
@@ -98,23 +111,38 @@ where
             batch.push(more);
         }
 
-        let flush_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            db.flush_wal(true)
-        }));
-        let err_msg = match &flush_result {
-            Ok(Ok(())) => None,
-            Ok(Err(e)) => Some(format!("flush_wal failed: {e}")),
-            Err(_) => Some("flush_wal panicked".to_string()),
+        let needs_flush = batch
+            .iter()
+            .any(|request| matches!(request, FlushRequest::Append(_)));
+        let err_msg = if needs_flush {
+            let flush_result =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| db.flush_wal(true)));
+            match &flush_result {
+                Ok(Ok(())) => None,
+                Ok(Err(e)) => Some(format!("flush_wal failed: {e}")),
+                Err(_) => Some("flush_wal panicked".to_string()),
+            }
+        } else {
+            None
         };
 
         if let Some(m) = &err_msg {
             tracing::error!(batch = batch.len(), "rocks WAL flush worker: {m}");
         }
 
-        for callback in batch {
-            match &err_msg {
-                None => callback.io_completed(Ok(())),
-                Some(m) => callback.io_completed(Err(io::Error::other(m.clone()))),
+        for request in batch {
+            match request {
+                FlushRequest::Append(callback) => match &err_msg {
+                    None => callback.io_completed(Ok(())),
+                    Some(m) => callback.io_completed(Err(io::Error::other(m.clone()))),
+                },
+                FlushRequest::Barrier(done) => {
+                    let result = match &err_msg {
+                        None => Ok(()),
+                        Some(m) => Err(m.clone()),
+                    };
+                    let _ = done.send(result);
+                }
             }
         }
     }
@@ -126,7 +154,7 @@ where
     C: RaftTypeConfig,
 {
     pub fn new(db: Arc<DB>) -> Self {
-        let (flush_tx, flush_rx) = tokio::sync::mpsc::unbounded_channel::<IOFlushed<C>>();
+        let (flush_tx, flush_rx) = tokio::sync::mpsc::unbounded_channel::<FlushRequest<C>>();
         let join = {
             let db = db.clone();
             std::thread::Builder::new()
@@ -137,11 +165,27 @@ where
         Self {
             db,
             worker: Arc::new(FlushWorkerHandle {
+                write_order: tokio::sync::Mutex::new(()),
                 tx: Some(flush_tx),
                 join: Some(join),
             }),
             _mark: PhantomData,
         }
+    }
+
+    async fn wait_for_prior_flushes(&self) -> Result<(), io::Error> {
+        let (done, completed) = tokio::sync::oneshot::channel();
+        self.worker
+            .tx
+            .as_ref()
+            .ok_or_else(|| io::Error::other("rocks-wal-flush worker is shut down"))?
+            .send(FlushRequest::Barrier(done))
+            .map_err(|_| io::Error::other("rocks-wal-flush worker is gone"))?;
+
+        completed
+            .await
+            .map_err(|_| io::Error::other("rocks-wal-flush barrier was dropped"))?
+            .map_err(io::Error::other)
     }
 
     fn cf_meta(&self) -> &ColumnFamily {
@@ -269,6 +313,8 @@ where
     }
 
     async fn save_vote(&mut self, vote: &VoteOf<C>) -> Result<(), io::Error> {
+        let _write_guard = self.worker.write_order.lock().await;
+        self.wait_for_prior_flushes().await?;
         self.put_meta::<meta::Vote>(vote)?;
 
         let db = self.db.clone();
@@ -284,6 +330,7 @@ where
     where
         I: IntoIterator<Item = EntryOf<C>> + Send,
     {
+        let _write_guard = self.worker.write_order.lock().await;
         for entry in entries {
             let id = id_to_bin(entry.index());
             self.db
@@ -304,13 +351,15 @@ where
             .tx
             .as_ref()
             .ok_or_else(|| io::Error::other("rocks-wal-flush worker is shut down"))?
-            .send(callback)
+            .send(FlushRequest::Append(callback))
             .map_err(|_| io::Error::other("rocks-wal-flush worker is gone"))?;
 
         Ok(())
     }
 
     async fn truncate(&mut self, log_id: LogIdOf<C>) -> Result<(), io::Error> {
+        let _write_guard = self.worker.write_order.lock().await;
+        self.wait_for_prior_flushes().await?;
         let from = id_to_bin(log_id.index());
         let to = id_to_bin(u64::MAX);
         self.db
@@ -323,6 +372,8 @@ where
     async fn purge(&mut self, log_id: LogIdOf<C>) -> Result<(), io::Error> {
         tracing::debug!("delete_log: [0, {:?}]", log_id);
 
+        let _write_guard = self.worker.write_order.lock().await;
+        self.wait_for_prior_flushes().await?;
         self.put_meta::<meta::LastPurged>(&log_id)?;
 
         let from = id_to_bin(0);

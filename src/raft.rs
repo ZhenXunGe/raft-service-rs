@@ -137,6 +137,60 @@ mod tests {
         Suite::test_all(RocksStoreBuilder).await.unwrap();
     }
 
+    /// A higher-term vote must not report completion before append callbacks
+    /// that were submitted earlier. OpenRaft tracks both operations in the same
+    /// monotonic IO progress cursor.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_vote_waits_for_pending_append_callbacks() {
+        use openraft::storage::IOFlushed;
+        use openraft::storage::RaftLogStorage;
+        use openraft::type_config::TypeConfigExt;
+
+        use crate::pb::internal::Entry;
+        use crate::pb::internal::LeaderId;
+        use crate::pb::internal::Vote;
+
+        const PENDING_APPENDS: usize = 16_384;
+
+        let tmp_dir = TempDir::new().unwrap();
+        let (mut log_store, _state_machine) = new_storage::<MockApplication, _>(tmp_dir.path())
+            .await
+            .unwrap();
+        let mut completions = Vec::with_capacity(PENDING_APPENDS);
+
+        for _ in 0..PENDING_APPENDS {
+            let (completed, receiver) = TypeConfig::<MockApplication>::oneshot();
+            log_store
+                .append(Vec::<Entry>::new(), IOFlushed::signal(completed))
+                .await
+                .unwrap();
+            completions.push(receiver);
+        }
+
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            log_store.save_vote(&Vote {
+                leader_id: Some(LeaderId {
+                    term: 2,
+                    node_id: 0,
+                }),
+                committed: false,
+            }),
+        )
+        .await
+        .expect("save_vote hung behind the flush barrier")
+        .unwrap();
+
+        for (index, mut receiver) in completions.into_iter().enumerate() {
+            match receiver.try_recv() {
+                Ok(Ok(())) => {}
+                other => panic!(
+                    "append callback {index} was not completed before save_vote returned: {other:?}"
+                ),
+            }
+        }
+    }
+
     /// Regression test for the match-server silent freeze: rapid successive
     /// writes from concurrent callers used to allow WAL-flush callbacks to
     /// complete out of order (detached spawn_blocking per append). openraft
