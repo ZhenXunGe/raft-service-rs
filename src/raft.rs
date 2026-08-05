@@ -136,4 +136,74 @@ mod tests {
     async fn test_store_with_rocks() {
         Suite::test_all(RocksStoreBuilder).await.unwrap();
     }
+
+    /// Regression test for the match-server silent freeze: rapid successive
+    /// writes from concurrent callers used to allow WAL-flush callbacks to
+    /// complete out of order (detached spawn_blocking per append). openraft
+    /// 0.10 collects completions through a last-write-wins watch channel, so
+    /// an out-of-order completion could permanently swallow the flush ack of
+    /// the highest log index — `committed` stalls and every subsequent
+    /// `client_write` hangs forever with no error.
+    ///
+    /// With the FIFO flush worker, completion order == append order by
+    /// construction, so this burst must always finish. A hang here (timeout
+    /// panic) means the ordering guarantee broke again.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_concurrent_burst_writes_do_not_hang() {
+        use std::collections::HashMap;
+        use std::time::Duration;
+
+        use crate::pb::common::Node;
+        use crate::server::RaftServer;
+
+        let tmp_dir = TempDir::new().unwrap();
+        let server = RaftServer::<MockApplication>::new(0, tmp_dir.path())
+            .await
+            .unwrap();
+
+        let ctl = server.control_client();
+        ctl.initialize(HashMap::from([(
+            0,
+            Node {
+                node_id: 0,
+                rpc_addr: String::new(),
+            },
+        )]))
+        .await
+        .unwrap();
+
+        let data = server.data_client();
+
+        // Wait for the single node to elect itself leader.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            match data.write(Request {}).await {
+                Ok(_) => break,
+                Err(_) if std::time::Instant::now() < deadline => {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                Err(e) => panic!("leader never established: {e}"),
+            }
+        }
+
+        // 4 concurrent writers × 250 writes: keeps multiple flushes in flight
+        // continuously — the exact condition that used to lose a flush ack.
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let d = data.clone();
+            handles.push(tokio::spawn(async move {
+                for i in 0..250 {
+                    tokio::time::timeout(Duration::from_secs(15), d.write(Request {}))
+                        .await
+                        .unwrap_or_else(|_| {
+                            panic!("client_write hung at iteration {i} — flush ack lost")
+                        })
+                        .unwrap();
+                }
+            }));
+        }
+        for h in handles {
+            h.await.unwrap();
+        }
+    }
 }

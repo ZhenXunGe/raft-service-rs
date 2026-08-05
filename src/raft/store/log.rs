@@ -28,9 +28,97 @@ use crate::raft::store::META_COLUMN;
 use crate::raft::store::log::meta::StoreMeta;
 
 #[derive(Clone)]
-pub struct RocksLogStore<C> {
+pub struct RocksLogStore<C>
+where
+    C: RaftTypeConfig,
+{
     db: Arc<DB>,
+    /// Shared handle to the dedicated WAL-flush worker. Cloned stores share
+    /// one worker; when the LAST clone drops, the channel closes and the
+    /// worker is joined — guaranteeing the thread (and its `Arc<DB>`) is gone
+    /// before teardown proceeds (otherwise RocksDB's C++ destructors race
+    /// process exit → SIGABRT "pthread lock: Invalid argument").
+    worker: Arc<FlushWorkerHandle<C>>,
     _mark: PhantomData<C>,
+}
+
+/// Owns the flush worker thread. Dropping it closes the queue (worker drains
+/// remaining callbacks, completing every one of them, then exits) and joins
+/// the thread.
+struct FlushWorkerHandle<C>
+where
+    C: RaftTypeConfig,
+{
+    /// FIFO queue into the worker. `Option` so `Drop` can close the channel
+    /// before joining. Callbacks are completed strictly in append order — see
+    /// `flush_worker` for why this ordering is load-bearing.
+    tx: Option<tokio::sync::mpsc::UnboundedSender<IOFlushed<C>>>,
+    join: Option<std::thread::JoinHandle<()>>,
+}
+
+impl<C> Drop for FlushWorkerHandle<C>
+where
+    C: RaftTypeConfig,
+{
+    fn drop(&mut self) {
+        // Close the queue first so the worker drains and exits...
+        self.tx.take();
+        // ...then wait for it, so its Arc<DB> is released deterministically.
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+    }
+}
+
+/// Dedicated WAL-flush worker: drains queued `IOFlushed` callbacks FIFO,
+/// performs ONE `flush_wal` per drained batch (the WAL is global, so a single
+/// flush covers every append that was enqueued before it — free group commit),
+/// then completes the callbacks in append order.
+///
+/// WHY ORDERING MATTERS (match-server silent-freeze root cause): openraft 0.10
+/// collects `io_completed` notifications through a WATCH channel (last write
+/// wins) drained by a forwarder that only reads the LATEST value. If flush
+/// callbacks complete out of order — which the previous per-append detached
+/// `spawn_blocking` allowed under rapid successive writes — the completion for
+/// the HIGHER log index can be overwritten by a lower one and is then lost
+/// forever: `committed` never advances past it, and every `client_write` /
+/// linearizable read hangs silently. A single FIFO worker makes out-of-order
+/// completion impossible by construction.
+///
+/// A `flush_wal` error or panic is reported loudly and propagated to every
+/// affected callback as an IO error (openraft treats that as Fatal — loud,
+/// not a silent hang).
+fn flush_worker<C>(db: Arc<DB>, mut rx: tokio::sync::mpsc::UnboundedReceiver<IOFlushed<C>>)
+where
+    C: RaftTypeConfig,
+{
+    while let Some(first) = rx.blocking_recv() {
+        let mut batch = vec![first];
+        while let Ok(more) = rx.try_recv() {
+            batch.push(more);
+        }
+
+        let flush_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            db.flush_wal(true)
+        }));
+        let err_msg = match &flush_result {
+            Ok(Ok(())) => None,
+            Ok(Err(e)) => Some(format!("flush_wal failed: {e}")),
+            Err(_) => Some("flush_wal panicked".to_string()),
+        };
+
+        if let Some(m) = &err_msg {
+            tracing::error!(batch = batch.len(), "rocks WAL flush worker: {m}");
+        }
+
+        for callback in batch {
+            match &err_msg {
+                None => callback.io_completed(Ok(())),
+                Some(m) => callback.io_completed(Err(io::Error::other(m.clone()))),
+            }
+        }
+    }
+    tracing::debug!("rocks-wal-flush worker exiting (log store dropped)");
 }
 
 impl<C> RocksLogStore<C>
@@ -38,8 +126,20 @@ where
     C: RaftTypeConfig,
 {
     pub fn new(db: Arc<DB>) -> Self {
+        let (flush_tx, flush_rx) = tokio::sync::mpsc::unbounded_channel::<IOFlushed<C>>();
+        let join = {
+            let db = db.clone();
+            std::thread::Builder::new()
+                .name("rocks-wal-flush".to_string())
+                .spawn(move || flush_worker::<C>(db, flush_rx))
+                .expect("failed to spawn rocks-wal-flush thread")
+        };
         Self {
             db,
+            worker: Arc::new(FlushWorkerHandle {
+                tx: Some(flush_tx),
+                join: Some(join),
+            }),
             _mark: PhantomData,
         }
     }
@@ -196,12 +296,16 @@ where
                 .map_err(|e| io::Error::other(e.to_string()))?;
         }
 
-        let db = self.db.clone();
-        let handle = spawn_blocking(move || {
-            let res = db.flush_wal(true).map_err(io::Error::other);
-            callback.io_completed(res);
-        });
-        drop(handle);
+        // Enqueue the completion callback to the dedicated FIFO flush worker.
+        // openraft calls `append` sequentially (&mut self), so queue order ==
+        // append order == completion order. NEVER complete these out of order
+        // or from detached tasks — see `flush_worker` for the failure mode.
+        self.worker
+            .tx
+            .as_ref()
+            .ok_or_else(|| io::Error::other("rocks-wal-flush worker is shut down"))?
+            .send(callback)
+            .map_err(|_| io::Error::other("rocks-wal-flush worker is gone"))?;
 
         Ok(())
     }

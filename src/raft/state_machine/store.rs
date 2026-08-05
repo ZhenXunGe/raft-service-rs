@@ -21,6 +21,7 @@ use crate::raft::config::type_config::StorageError;
 use crate::raft::config::type_config::StoredMembership;
 use crate::raft::config::type_config::TypeConfig;
 use crate::raft::state_machine::data::StateMachineData;
+use crate::raft::state_machine::snapshot::FrozenSnapshotBuilder;
 use crate::raft::state_machine::snapshot::StoredSnapshot;
 use crate::raft::store::STORE_COLUMN;
 
@@ -90,11 +91,41 @@ where
     }
 
     fn get_current_snapshot_(&self) -> Result<Option<StoredSnapshot<A::Config>>, io::Error> {
-        Ok(self
+        // Try standard format first. Once a new snapshot is taken it overwrites this
+        // key with a valid entry and snap_v2 is never consulted again.
+        let standard = self
             .db
             .get_cf(self.store(), b"snapshot")
             .map_err(io::Error::other)?
-            .and_then(|v| serde_json::from_slice(&v).ok()))
+            .and_then(|v| serde_json::from_slice::<StoredSnapshot<A::Config>>(&v).ok());
+
+        if let Some(ref snap) = standard {
+            if snap.meta.last_log_id.is_some() {
+                return Ok(standard);
+            }
+        }
+
+        // Fall back to snap_v2 format written by an intermediate local version that
+        // stored meta and data as separate RocksDB keys instead of a combined JSON blob.
+        if let Some(meta_bytes) = self
+            .db
+            .get_cf(self.store(), b"snap_v2_meta")
+            .map_err(io::Error::other)?
+        {
+            if let Ok(meta) = serde_json::from_slice::<SnapshotMeta<A::Config>>(&meta_bytes) {
+                if meta.last_log_id.is_some() {
+                    if let Some(data) = self
+                        .db
+                        .get_cf(self.store(), b"snap_v2_data")
+                        .map_err(io::Error::other)?
+                    {
+                        return Ok(Some(StoredSnapshot { meta, data }));
+                    }
+                }
+            }
+        }
+
+        Ok(standard)
     }
 
     pub fn set_current_snapshot_(&self, snap: StoredSnapshot<A::Config>) -> Result<(), io::Error> {
@@ -118,7 +149,7 @@ impl<A> RaftStateMachine<TypeConfig<A::Config>> for StateMachineStore<A>
 where
     A: ApplicationStateMachine,
 {
-    type SnapshotBuilder = Self;
+    type SnapshotBuilder = FrozenSnapshotBuilder<A>;
 
     async fn applied_state(
         &mut self,
@@ -175,7 +206,28 @@ where
 
     async fn get_snapshot_builder(&mut self) -> Self::SnapshotBuilder {
         self.snapshot_idx += 1;
-        self.clone()
+        // `&mut self` guarantees no concurrent `apply` is running, so
+        // `last_applied_log` and `application_data` are in a consistent state:
+        // every entry up to `last_applied_log` has been fully written to the
+        // state machine.  We serialize the state here, while we own exclusive
+        // access, and hand the frozen bytes to the builder.  `build_snapshot`
+        // can then run concurrently with subsequent `apply` calls without any
+        // risk of the snapshot recording a `last_applied_log` that is ahead of
+        // the serialized data.
+        let pre_exported = {
+            let guard = self.state_machine.application_data.read().await;
+            guard
+                .export()
+                .map_err(|e| e.to_string())
+                .and_then(|exported| serde_json::to_vec(&exported).map_err(|e| e.to_string()))
+        };
+        FrozenSnapshotBuilder {
+            last_applied_log: self.state_machine.last_applied_log,
+            last_membership: self.state_machine.last_membership.clone(),
+            pre_exported,
+            snapshot_idx: self.snapshot_idx,
+            db: self.db.clone(),
+        }
     }
 
     async fn begin_receiving_snapshot(&mut self) -> Result<SnapshotData<A::Config>, io::Error> {
